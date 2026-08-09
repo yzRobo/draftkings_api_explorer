@@ -7,13 +7,24 @@ import re
 import os
 import sys
 import traceback
+import hashlib
+import subprocess
+import webbrowser
 from curl_cffi import requests as cffi_requests
 import pandas as pd
 from typing import Dict, Any, List, Tuple, Optional
 from collections import defaultdict, Counter
 
+APP_VERSION = "0.2.0"
+
 DEFAULT_API_BASE = "https://sportsbook-nash.draftkings.com/api/sportscontent/dkusoh/v1"
 DEFAULT_LEAGUE_ID = "88808"  # NFL
+
+# The update source is deliberately hardcoded and not configurable: anything that
+# can redirect this URL can redirect what code the app downloads and runs.
+UPDATE_REPO = "yzRobo/draftkings_api_explorer"
+UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+RELEASES_PAGE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
 
 # --- HELPER FUNCTION FOR PYINSTALLER ---
 def resource_path(relative_path):
@@ -42,13 +53,21 @@ def load_config() -> Dict[str, str]:
     Keeping the API base in config means a DraftKings host change can be worked
     around without editing code.
     """
-    config = {'api_base': DEFAULT_API_BASE, 'default_league_id': DEFAULT_LEAGUE_ID}
+    config = {
+        'api_base': DEFAULT_API_BASE,
+        'default_league_id': DEFAULT_LEAGUE_ID,
+        'check_updates_on_startup': True,
+    }
     try:
         with open(resource_path('config.json'), 'r', encoding='utf-8') as f:
             loaded = json.load(f)
-        for key in config:
-            if isinstance(loaded.get(key), str) and loaded[key].strip():
-                config[key] = loaded[key].strip()
+        for key, default in config.items():
+            value = loaded.get(key)
+            if isinstance(default, bool):
+                if isinstance(value, bool):
+                    config[key] = value
+            elif isinstance(value, str) and value.strip():
+                config[key] = value.strip()
     except Exception:
         # A missing or malformed config is not fatal; the defaults are correct.
         pass
@@ -56,6 +75,147 @@ def load_config() -> Dict[str, str]:
 
 CONFIG = load_config()
 DK_API_BASE = CONFIG['api_base']
+
+# --- AUTO-UPDATER ---
+class UpdateError(Exception):
+    """Raised when an update cannot be completed safely."""
+
+def parse_version(value: str) -> Tuple[int, ...]:
+    """Turn 'v0.2.0' into (0, 2, 0). Trailing non-numeric parts are ignored."""
+    cleaned = re.sub(r'^[vV]', '', (value or '').strip())
+    numbers = []
+    for part in re.split(r'[.\-+_]', cleaned):
+        if part.isdigit():
+            numbers.append(int(part))
+        else:
+            break
+    return tuple(numbers) if numbers else (0,)
+
+def is_newer_version(candidate: str, current: str) -> bool:
+    """
+    True when `candidate` is a strictly newer version than `current`.
+    Compares numerically so 0.10.0 correctly beats 0.9.0.
+    """
+    new, old = parse_version(candidate), parse_version(current)
+    width = max(len(new), len(old))
+    new += (0,) * (width - len(new))
+    old += (0,) * (width - len(old))
+    return new > old
+
+def fetch_latest_release() -> Dict[str, Any]:
+    """Ask GitHub for the newest published release (drafts/prereleases excluded)."""
+    response = cffi_requests.get(
+        UPDATE_API_URL,
+        headers={
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': f'dk-api-explorer/{APP_VERSION}',
+        },
+        impersonate="chrome110",
+        timeout=20,
+    )
+    response.raise_for_status()
+    return response.json()
+
+def select_exe_asset(release: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Pick the Windows executable from a release. Matched by name rather than
+    position so that adding other assets later cannot break the updater.
+    """
+    for asset in release.get('assets', []):
+        name = (asset.get('name') or '').lower()
+        if name.startswith('dk_api_explorer') and name.endswith('.exe'):
+            return asset
+    return None
+
+def download_verified_asset(asset: Dict[str, Any], progress=None) -> str:
+    """
+    Download a release asset and verify it before it is allowed anywhere near
+    execution. The download lands in the target directory so the final swap is a
+    same-volume rename. Returns the path to the verified file.
+    """
+    expected_digest = (asset.get('digest') or '')
+    if not expected_digest.startswith('sha256:'):
+        raise UpdateError(
+            "The release asset has no SHA-256 digest published, so it cannot be "
+            "verified. Update manually from the releases page instead."
+        )
+    expected_hash = expected_digest.split(':', 1)[1].strip().lower()
+    expected_size = asset.get('size')
+
+    url = asset.get('browser_download_url')
+    if not url:
+        raise UpdateError("The release asset has no download URL.")
+
+    destination = os.path.join(app_data_dir(), f"{asset.get('name')}.download")
+    if progress:
+        progress(f"Downloading {asset.get('name')} ({(expected_size or 0) / 1048576:.1f} MB)...")
+
+    response = cffi_requests.get(url, impersonate="chrome110", timeout=300)
+    response.raise_for_status()
+    payload = response.content
+
+    if expected_size is not None and len(payload) != expected_size:
+        raise UpdateError(
+            f"Download size mismatch (expected {expected_size} bytes, got {len(payload)})."
+        )
+
+    actual_hash = hashlib.sha256(payload).hexdigest()
+    if actual_hash != expected_hash:
+        raise UpdateError(
+            "Checksum mismatch — the download does not match the published "
+            "release and has been discarded."
+        )
+
+    with open(destination, 'wb') as f:
+        f.write(payload)
+
+    if progress:
+        progress("Download verified (SHA-256 matches the published release).")
+    return destination
+
+def cleanup_previous_update() -> None:
+    """
+    Remove the renamed executable left behind by a previous update. Windows will
+    not delete a running .exe, so the old one can only be cleared on next launch.
+    """
+    if not getattr(sys, 'frozen', False):
+        return
+    stale = sys.executable + '.old'
+    try:
+        if os.path.exists(stale):
+            os.remove(stale)
+    except OSError:
+        # Still locked, or no permission. It is harmless; try again next launch.
+        pass
+
+def apply_update_and_restart(downloaded_path: str) -> None:
+    """
+    Swap the verified download in for the running executable and relaunch.
+
+    Windows refuses to overwrite a running .exe but does allow renaming it, so
+    the current one is moved aside and deleted on the next start.
+    """
+    if not getattr(sys, 'frozen', False):
+        raise UpdateError("Automatic replacement only applies to the packaged .exe build.")
+
+    target = sys.executable
+    backup = target + '.old'
+
+    try:
+        if os.path.exists(backup):
+            os.remove(backup)
+    except OSError:
+        pass
+
+    os.rename(target, backup)
+    try:
+        os.replace(downloaded_path, target)
+    except Exception:
+        # Put the working executable back before giving up.
+        os.rename(backup, target)
+        raise
+
+    subprocess.Popen([target], close_fds=True)
 
 # --- REFERENCE DATA LOADER ---
 def load_and_format_reference_data() -> List[Dict]:
@@ -626,7 +786,7 @@ def apply_smart_formatting(df: pd.DataFrame, market_type: str, analysis: Dict) -
 class ScraperApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("DraftKings API Scraper - Dynamic Parser")
+        self.root.title(f"DraftKings API Scraper - Dynamic Parser (v{APP_VERSION})")
         self.root.geometry("950x700")
         
         menubar = Menu(root)
@@ -643,6 +803,11 @@ class ScraperApp:
         menubar.add_cascade(label="Tools", menu=tools_menu)
         tools_menu.add_command(label="Analyze API Structure", command=self.analyze_structure_only)
         tools_menu.add_command(label="List Live Sub-Categories", command=self.list_live_subcategories)
+
+        help_menu = Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Help", menu=help_menu)
+        help_menu.add_command(label="Check for Updates...", command=self.check_for_updates)
+        help_menu.add_command(label="About", command=self.show_about)
         
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(expand=True, fill='both', padx=10, pady=10)
@@ -660,7 +825,15 @@ class ScraperApp:
         self.last_analysis = {}
         self.last_raw_data = {}
         self.scraped_df = None
+        self.update_in_progress = False
         self.root.after(100, self.process_queue)
+
+        # Clear the executable left behind by a previous update, then look for a
+        # new one in the background. Both are silent unless there is something
+        # to report, so a GitHub outage never blocks startup.
+        cleanup_previous_update()
+        if CONFIG.get('check_updates_on_startup', True):
+            threading.Thread(target=self._run_update_check, args=(True,), daemon=True).start()
 
     def setup_scraper_tab(self):
         input_frame = tk.Frame(self.scraper_tab, padx=10, pady=10)
@@ -980,6 +1153,141 @@ class ScraperApp:
         except Exception as e:
             self.log_queue.put(f"ERROR listing sub-categories: {e}")
             self.set_idle_state("Sub-category listing failed", "red")
+
+    def show_about(self):
+        """Version and project information."""
+        messagebox.showinfo(
+            "About",
+            f"DraftKings API Explorer\nVersion {APP_VERSION}\n\n"
+            f"https://github.com/{UPDATE_REPO}"
+        )
+
+    def check_for_updates(self):
+        """Manual update check from the Help menu."""
+        if self.update_in_progress:
+            messagebox.showinfo("Update", "An update check is already running.")
+            return
+        self.update_in_progress = True
+        self.log_message(f"\n--- Checking for updates (current version {APP_VERSION}) ---")
+        threading.Thread(target=self._run_update_check, args=(False,), daemon=True).start()
+
+    def _run_update_check(self, silent):
+        """
+        Worker thread: ask GitHub what the newest release is.
+
+        `silent` is used for the automatic check at startup, where being offline
+        or rate-limited should pass unnoticed rather than raising a dialog.
+        """
+        try:
+            release = fetch_latest_release()
+            latest = release.get('tag_name', '')
+
+            if not is_newer_version(latest, APP_VERSION):
+                if not silent:
+                    self.log_queue.put(f"  You are on the latest version ({APP_VERSION}).")
+                    self.run_on_ui(lambda: messagebox.showinfo(
+                        "Up to Date", f"You are running the latest version ({APP_VERSION})."
+                    ))
+                return
+
+            asset = select_exe_asset(release)
+            self.log_queue.put(f"  Update available: {latest} (you have {APP_VERSION})")
+            self.run_on_ui(lambda: self._prompt_for_update(release, asset, latest))
+
+        except Exception as e:
+            # A failed update check must never interrupt normal use.
+            self.log_queue.put(f"  Update check failed: {e}")
+            if not silent:
+                self.run_on_ui(lambda: messagebox.showerror(
+                    "Update Check Failed",
+                    f"Could not check for updates.\n\n{e}"
+                ))
+        finally:
+            if not silent:
+                self.update_in_progress = False
+
+    def _prompt_for_update(self, release, asset, latest):
+        """Ask whether to install. Runs on the UI thread."""
+        notes = (release.get('body') or '').strip()
+        summary = notes.splitlines()[0][:200] if notes else "No release notes provided."
+
+        # Only the packaged build can replace itself; from source, point at git.
+        if not getattr(sys, 'frozen', False):
+            self.update_in_progress = False
+            self.log_queue.put(
+                f"  Running from source — pull the latest code instead: {RELEASES_PAGE_URL}"
+            )
+            if messagebox.askyesno(
+                "Update Available",
+                f"Version {latest} is available (you have {APP_VERSION}).\n\n{summary}\n\n"
+                "You are running from source, so this cannot self-update.\n"
+                "Open the releases page?"
+            ):
+                webbrowser.open(RELEASES_PAGE_URL)
+            return
+
+        if not asset:
+            self.update_in_progress = False
+            if messagebox.askyesno(
+                "Update Available",
+                f"Version {latest} is available, but it has no Windows executable "
+                "attached.\n\nOpen the releases page?"
+            ):
+                webbrowser.open(RELEASES_PAGE_URL)
+            return
+
+        size_mb = (asset.get('size') or 0) / 1048576
+        if not messagebox.askyesno(
+            "Update Available",
+            f"Version {latest} is available (you have {APP_VERSION}).\n\n{summary}\n\n"
+            f"Download and install it now? ({size_mb:.1f} MB)\n"
+            "The application will restart when it finishes."
+        ):
+            self.update_in_progress = False
+            self.log_queue.put("  Update declined.")
+            return
+
+        # Held for the whole download so a second check cannot start one too.
+        self.update_in_progress = True
+        self.status_label.config(text=f"Downloading update {latest}...", fg="orange")
+        threading.Thread(target=self._run_update_download, args=(asset, latest), daemon=True).start()
+
+    def _run_update_download(self, asset, latest):
+        """Worker thread: download, verify, then hand back to the UI to install."""
+        try:
+            path = download_verified_asset(asset, progress=self.log_queue.put)
+            self.run_on_ui(lambda: self._finish_update(path, latest))
+        except Exception as e:
+            self.log_queue.put(f"  Update failed: {e}")
+            self.update_in_progress = False
+            self.set_idle_state("Update failed", "red")
+            self.run_on_ui(lambda: messagebox.showerror(
+                "Update Failed",
+                f"The update could not be installed.\n\n{e}\n\n"
+                f"You can download it manually from:\n{RELEASES_PAGE_URL}"
+            ))
+
+    def _finish_update(self, path, latest):
+        """Swap in the verified download and relaunch. Runs on the UI thread."""
+        try:
+            apply_update_and_restart(path)
+        except Exception as e:
+            self.update_in_progress = False
+            self.log_queue.put(f"  Could not replace the executable: {e}")
+            self.set_idle_state("Update failed", "red")
+            if messagebox.askyesno(
+                "Update Failed",
+                f"Version {latest} was downloaded and verified, but the running "
+                f"program could not be replaced.\n\n{e}\n\n"
+                "This is usually antivirus holding the file open.\n"
+                "Open the releases page to install it manually?"
+            ):
+                webbrowser.open(RELEASES_PAGE_URL)
+            return
+
+        # The replacement is already starting; this instance must release the file.
+        self.root.destroy()
+        sys.exit(0)
 
     def view_structure_analysis(self):
         """View the last structure analysis in a new window"""

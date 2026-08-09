@@ -81,6 +81,9 @@ This method works for all operating systems (Windows, macOS, Linux) and is the s
 - **Built-in ID reference** for league, category, and subcategory IDs
 - **Live ID lookup** (`Tools > List Live Sub-Categories`) for when the bundled
   reference goes stale
+- **Built-in auto-updater** — the packaged build checks GitHub Releases on start,
+  verifies the SHA-256 of any download against the published release, then
+  replaces itself and restarts
 - Designed to work with the **DraftKings NFL League ID** (`88808`)
 
 ---
@@ -111,6 +114,29 @@ This method works for all operating systems (Windows, macOS, Linux) and is the s
 
 - Browse through categories and subcategories with corresponding IDs.
 - Click any ID entry to auto-populate the Viewer tab’s input fields.
+
+### Updates
+
+The `.exe` build keeps itself current:
+
+- On launch it quietly asks GitHub for the newest release. If you are up to date,
+  or GitHub is unreachable, nothing is shown.
+- When a newer version exists you are shown the release notes and asked whether to
+  install it.
+- The download is checked against the SHA-256 digest GitHub publishes for the
+  release asset. A mismatch aborts the update — a file that fails verification is
+  never written to disk, let alone run.
+- The running program is renamed aside, the new build takes its place, and the app
+  restarts. The old executable is deleted on the next launch.
+
+Set `"check_updates_on_startup": false` in `config.json` to disable the automatic
+check; `Help > Check for Updates...` always works regardless.
+
+Running from source, the updater only tells you a new version exists and links to
+the releases page — it will never overwrite your working copy. Use `git pull`.
+
+> **Upgrading from v0.1.1 or earlier:** those builds predate the updater, so this
+> one has to be downloaded manually. Updates after that are automatic.
 
 ### Keeping IDs Current
 

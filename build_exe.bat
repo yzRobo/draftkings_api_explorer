@@ -24,13 +24,15 @@ if "%VERSION%"=="" (
 
 :: Set the name of the virtual environment directory
 set "VENV_DIR=venv"
+:: Fall back to '.venv' if that is what exists
+if not exist "%VENV_DIR%\Scripts\activate.bat" if exist ".venv\Scripts\activate.bat" set "VENV_DIR=.venv"
 set "OUTPUT_NAME=DK_API_EXPLORER_v%VERSION%"
 set "SPEC_FILE=%OUTPUT_NAME%.spec"
 
 :: Check if the virtual environment exists
 if not exist "%VENV_DIR%\Scripts\activate.bat" (
     echo ERROR: Virtual environment not found.
-    echo Please run the 'run_scraper.bat' file at least once to create it before building.
+    echo Please run the 'run.bat' file at least once to create it before building.
     pause
     exit /b 1
 )

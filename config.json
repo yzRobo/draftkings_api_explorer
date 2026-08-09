@@ -1,4 +1,5 @@
 {
   "api_base": "https://sportsbook-nash.draftkings.com/api/sportscontent/dkusoh/v1",
-  "default_league_id": "88808"
+  "default_league_id": "88808",
+  "check_updates_on_startup": true
 }
