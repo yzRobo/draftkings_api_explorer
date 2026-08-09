@@ -1,5 +1,4 @@
 {
-  "draftkings_2025": {
-    "api_url": "https://sportsbook-nash.draftkings.com/api/sportscontent/dkusoh/v1/leagues/88808/categories/1286"
-  }
+  "api_base": "https://sportsbook-nash.draftkings.com/api/sportscontent/dkusoh/v1",
+  "default_league_id": "88808"
 }

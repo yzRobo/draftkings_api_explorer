@@ -2,11 +2,14 @@
     {
       "category_name": "WINS (Category ID: 1286)",
       "subcategories": [
-        "Regular Season Wins (ID: 17455)",
-        "Most Wins (ID: 13365)",
-        "Fewest Wins (ID: 13367)",
+        "Regular Season Wins (ID: 13354)",
+        "Matchups (ID: 13357)",
         "Undefeated (ID: 13360)",
-        "0-17 (ID: 13368)"
+        "Most Wins (ID: 13365)",
+        "Last Undefeated (ID: 13363)",
+        "Fewest Wins (ID: 13367)",
+        "0-17 (ID: 13368)",
+        "Last Winless Team (ID: 13370)"
       ]
     },
     {
@@ -14,23 +17,26 @@
       "subcategories": [
         "Champion (ID: 10500)",
         "Conference Winner (ID: 4651)",
-        "Division Winner (ID: 5629)",
+        "Division Winner (ID: 7293)",
         "Name the Finalists (ID: 7302)",
         "Stage of Elimination (ID: 9159)",
-        "Number 1 Seed (ID: 10107)",
         "Exact Result (ID: 10249)",
-        "Winning Conference (ID: 15901)",
-        "Champion Specials (ID: 6447)"
+        "Champion Specials (ID: 6447)",
+        "To Advance Further (ID: 14492)",
+        "Winning Conference (ID: 15901)"
       ]
     },
     {
       "category_name": "AWARDS (Category ID: 787)",
       "subcategories": [
         "MVP (ID: 13339)",
+        "OROY (Offensive Rookie of the Year) (ID: 13342)",
+        "DROY (Defensive Rookie of the Year) (ID: 13343)",
         "OPOY (Offensive Player of the Year) (ID: 13340)",
         "DPOY (Defensive Player of the Year) (ID: 13341)",
-        "OROY (Offensive Rookie of the Year) (ID: 13342)",
-        "DROY (Defensive Rookie of the Year) (ID: 13343)"
+        "Comeback Player of the Year (ID: 13345)",
+        "Protector of the Year (ID: 18166)",
+        "MVP & SB Winner (ID: 18281)"
       ]
     },
     {
@@ -38,11 +44,12 @@
       "subcategories": [
         "Passing Yards (ID: 17147)",
         "Passing TDs (ID: 17148)",
-        "Rushing Yards (ID: 17223)",
-        "Rushing TDs (ID: 17224)",
         "Receiving Yards (ID: 17314)",
         "Receiving TDs (ID: 17315)",
-        "Sacks (ID: 17316)"
+        "Rushing Yards (ID: 17223)",
+        "Rushing TDs (ID: 17224)",
+        "Sacks (ID: 17316)",
+        "Receptions (ID: 20168)"
       ]
     },
     {
@@ -63,32 +70,87 @@
       "subcategories": [
         "Pass Yards (ID: 15379)",
         "Rush Yards (ID: 15380)",
-        "Rec Yards (ID: 15381)"
+        "Rec Yards (ID: 15381)",
+        "Most Passing TDs (ID: 18156)",
+        "Most Rush TDs (ID: 15670)",
+        "Most Rec TDs (ID: 15651)",
+        "Sacks (ID: 15661)",
+        "QB INTs (ID: 15820)",
+        "Receptions (ID: 15885)"
       ]
     },
     {
       "category_name": "PLAYOFFS (Category ID: 1076)",
       "subcategories": [
-        "To Make the Playoffs (ID: 15399)",
-        "To Miss the Playoffs (ID: 15398)",
-        "Make Playoff Parlays (ID: 17717)",
-        "Make/Miss Playoff Parlays (ID: 17825)"
+        "To Make the Playoffs (ID: 20165)",
+        "To Miss the Playoffs (ID: 20166)",
+        "Number 1 Seed (ID: 18294)"
       ]
     },
     {
       "category_name": "DIVISION SPECIALS (Category ID: 820)",
       "subcategories": [
-          "Division Standings (ID: 13041)",
-          "1-2 Exact (ID: 13141)",
+          "Division Wins (ID: 7624)",
+          "Division Standings (ID: 19708)",
+          "1-2 Exact (ID: 19709)",
           "Top 2 (ID: 11781)",
-          "Exact Order (ID: 13163)"
+          "Exact Order (ID: 7629)",
+          "Perfect Record (ID: 13103)",
+          "Worst to First (ID: 14485)",
+          "Division Most Wins (ID: 15437)"
+      ]
+    },
+    {
+      "category_name": "MILESTONES (Category ID: 1228)",
+      "subcategories": [
+          "Pass Yards (ID: 18000)",
+          "Pass TDs (ID: 17995)",
+          "Rush Yards (ID: 17998)",
+          "Rush TDs (ID: 17999)",
+          "Rec Yards (ID: 17996)",
+          "Rec TDs (ID: 17997)",
+          "Sacks (ID: 18152)"
+      ]
+    },
+    {
+      "category_name": "SEASON HIGH TOTALS (Category ID: 1627)",
+      "subcategories": [
+          "Passing (ID: 15689)",
+          "Rushing (ID: 15687)",
+          "Receiving (ID: 15686)",
+          "Defense (ID: 15690)",
+          "Field Goals (ID: 15691)",
+          "Longest TD (ID: 15688)"
+      ]
+    },
+    {
+      "category_name": "FAST FUTURES (Category ID: 1872)",
+      "subcategories": [
+          "Team (ID: 18446)",
+          "Any Player X+ (ID: 18451)",
+          "Pass Leaders (ID: 19781)",
+          "Rush Leaders (ID: 19782)",
+          "Receiving Leaders (ID: 19783)"
+      ]
+    },
+    {
+      "category_name": "SEASON SPECIALS (Category ID: 786)",
+      "subcategories": [
+          "Scoring Specials (ID: 20155)"
+      ]
+    },
+    {
+      "category_name": "TEAM PROPS - SEASON (Category ID: 530)",
+      "subcategories": [
+          "More Wins Than (ID: 20121)"
       ]
     },
     {
       "category_name": "TEAM SPECIALS (Category ID: 863)",
       "subcategories": [
-          "This category contains one subcategory for each NFL team.",
-          "Example: ARI Cardinals (ID: 8493), ATL Falcons (ID: 8494), etc."
+          "Mixed (ID: 11640)",
+          "Note: per-team subcategories only appear while that team has offers posted.",
+          "Example: ATL Falcons (ID: 8494), DAL Cowboys (ID: 8501), KC Chiefs (ID: 8506)"
       ]
     },
     {

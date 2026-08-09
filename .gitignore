@@ -25,6 +25,7 @@ build/
 *.csv
 *.xlsx
 *.json.backup
+raw_data_*.json
 output/
 temp/
 saved_data/

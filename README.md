@@ -73,9 +73,14 @@ This method works for all operating systems (Windows, macOS, Linux) and is the s
   - Division Specials
   - Team Specials
   - Game-Specific Props
-- **Data parsing and pivoting** for Over/Under markets
-- **Export to CSV**
+- **Data parsing and pivoting** for Over/Under markets, including player props
+- **Accurate main-line detection** — the primary line comes from DraftKings' own
+  `main` flag rather than being guessed from the odds, so alternate lines are never
+  mistaken for the real one
+- **Export to CSV / Excel**, plus raw JSON export of the last API response
 - **Built-in ID reference** for league, category, and subcategory IDs
+- **Live ID lookup** (`Tools > List Live Sub-Categories`) for when the bundled
+  reference goes stale
 - Designed to work with the **DraftKings NFL League ID** (`88808`)
 
 ---
@@ -95,7 +100,7 @@ This method works for all operating systems (Windows, macOS, Linux) and is the s
 1. **Input Fields:**
    - League ID (e.g., `88808` for NFL)
    - Category ID (e.g., `1286`)
-   - Sub-Category ID (e.g., `17455`)
+   - Sub-Category ID (e.g., `13354`)
 2. **Click “Grab Data”** to retrieve market data from DraftKings.
 3. The data will be displayed in the log window.
 4. Click “Save Results” to export the latest data to a CSV file.
@@ -107,6 +112,13 @@ This method works for all operating systems (Windows, macOS, Linux) and is the s
 - Browse through categories and subcategories with corresponding IDs.
 - Click any ID entry to auto-populate the Viewer tab’s input fields.
 
+### Keeping IDs Current
+
+DraftKings rotates sub-category IDs between seasons, and a stale ID returns an
+empty result rather than an error. When that happens, use **Tools > List Live
+Sub-Categories** to print the IDs DraftKings is serving right now, and update
+`id_reference.json` from that listing.
+
 ---
 
 ## Output Example
@@ -116,17 +128,22 @@ Example of parsed betting market data:
 ```
 --- New Data Request ---
 Fetching data from DraftKings...
-  League ID: 88808, Category ID: 1286, Sub-Category ID: 17455
+  League ID: 88808, Category ID: 1286, Sub-Category ID: 13354
   Successfully fetched data feed.
-  Parsed 64 betting selections.
+  Parsed 320 betting selections.
 --- Request Complete ---
 
-Participant   Line  Over Odds  Under Odds
------------  -----  ---------  ----------
-Dolphins     10.5   +150       -170
-Patriots     7.5    +100       -120
+Participant     Line  Over Odds  Under Odds
+-------------  -----  ---------  ----------
+BAL Ravens      11.5  +115       -140
+MIA Dolphins     3.5  -150       +120
 ...
 ```
+
+> **Note:** DraftKings rotates its sub-category IDs between seasons, so the IDs in
+> `id_reference.json` can go stale. If a request returns no selections, the IDs are the
+> first thing to check — the `subcategories` array in any category response lists the
+> current ones.
 
 ---
 
@@ -147,7 +164,7 @@ The `id_reference.json` file contains league market categories and subcategories
   {
     "category_name": "WINS (Category ID: 1286)",
     "subcategories": [
-      "Regular Season Wins (ID: 17455)",
+      "Regular Season Wins (ID: 13354)",
       "Most Wins (ID: 13365)",
       "Fewest Wins (ID: 13367)"
     ]
@@ -184,8 +201,8 @@ draftkings_api_explorer/
 
 ## Coming Soon / To Do
 
-- Correct Formatting of more API categories to ensure output looks correct
 - Add support for retrieving data across multiple subcategory IDs
+- Optionally export the full alternate-line ladder alongside the main line
 
 ---
 

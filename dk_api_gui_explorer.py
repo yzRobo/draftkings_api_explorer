@@ -6,10 +6,14 @@ import json
 import re
 import os
 import sys
+import traceback
 from curl_cffi import requests as cffi_requests
 import pandas as pd
-from typing import Dict, Any, List, Tuple, Optional, Set
+from typing import Dict, Any, List, Tuple, Optional
 from collections import defaultdict, Counter
+
+DEFAULT_API_BASE = "https://sportsbook-nash.draftkings.com/api/sportscontent/dkusoh/v1"
+DEFAULT_LEAGUE_ID = "88808"  # NFL
 
 # --- HELPER FUNCTION FOR PYINSTALLER ---
 def resource_path(relative_path):
@@ -22,18 +26,86 @@ def resource_path(relative_path):
 
     return os.path.join(base_path, relative_path)
 
+def app_data_dir() -> str:
+    """
+    Writable directory for output files. _MEIPASS is a temp folder that is deleted
+    on exit, so bundled builds write next to the .exe instead.
+    """
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+# --- CONFIGURATION ---
+def load_config() -> Dict[str, str]:
+    """
+    Load config.json if it is present, falling back to built-in defaults.
+    Keeping the API base in config means a DraftKings host change can be worked
+    around without editing code.
+    """
+    config = {'api_base': DEFAULT_API_BASE, 'default_league_id': DEFAULT_LEAGUE_ID}
+    try:
+        with open(resource_path('config.json'), 'r', encoding='utf-8') as f:
+            loaded = json.load(f)
+        for key in config:
+            if isinstance(loaded.get(key), str) and loaded[key].strip():
+                config[key] = loaded[key].strip()
+    except Exception:
+        # A missing or malformed config is not fatal; the defaults are correct.
+        pass
+    return config
+
+CONFIG = load_config()
+DK_API_BASE = CONFIG['api_base']
+
 # --- REFERENCE DATA LOADER ---
 def load_and_format_reference_data() -> List[Dict]:
     """Loads reference data from the bundled JSON file."""
     try:
         # Use resource_path to find the file in dev or in the bundled .exe
         path = resource_path('id_reference.json')
-        with open(path, 'r') as f: 
+        with open(path, 'r', encoding='utf-8') as f:
             return json.load(f)
     except Exception as e:
         # If there's an error, we can show it for debugging
         messagebox.showerror("Error Loading Data", f"Could not load id_reference.json.\n\nError: {e}")
         return []
+
+# --- FEED NORMALISATION HELPERS ---
+# DraftKings prefixes most futures market names with the league and season, e.g.
+# "NFL 2026/27 - Matthew Stafford Regular Season Passing Yards", and on some
+# markets it folds the line into the label ("Over 3949.5") instead of populating
+# the separate 'points' field. Both break naive subject/line extraction, so every
+# parsing path normalises through these two helpers first.
+LEAGUE_SEASON_PREFIX_RE = re.compile(r'^[A-Za-z]{2,5}\s+\d{4}(?:/\d{2,4})?\s+-\s+')
+# Prefixes that are never a real team or player, so must not become a 'Subject'.
+GENERIC_SUBJECTS = {'regular season', 'season', 'total', 'totals', 'the'}
+EMBEDDED_LINE_LABEL_RE = re.compile(r'^(Over|Under)\s+([+-]?\d+(?:\.\d+)?)$', re.IGNORECASE)
+
+def normalize_market_name(market_name: str) -> str:
+    """Strip DK's leading '<LEAGUE> <SEASON> - ' prefix from a market name."""
+    return LEAGUE_SEASON_PREFIX_RE.sub('', market_name or '').strip()
+
+def resolve_outcome(selection: Dict) -> Tuple[str, Optional[float]]:
+    """
+    Return a (label, points) pair for a selection, coping with both feed shapes:
+    a plain 'Over' label plus a 'points' field, or a combined 'Over 3949.5' label.
+    """
+    label = selection.get('label', '') or ''
+    points = selection.get('points')
+
+    match = EMBEDDED_LINE_LABEL_RE.match(label.strip())
+    if match:
+        label = match.group(1).capitalize()
+        if points is None:
+            points = float(match.group(2))
+        return label, points
+
+    # Fall back to the explicit outcome type when the label is something else.
+    outcome = selection.get('outcomeType')
+    if outcome in ('Over', 'Under') and label not in ('Over', 'Under'):
+        label = outcome
+
+    return label, points
 
 # --- DYNAMIC STRUCTURE ANALYZER ---
 class StructureAnalyzer:
@@ -211,51 +283,51 @@ class EnhancedDynamicParser:
         result = {
             'Subject': 'N/A',
             'Proposition': 'N/A',
-            'Odds': 'N/A'
+            'Odds': 'N/A',
+            # DK flags its primary line on the selection; alternates leave it unset.
+            'Main': bool(selection.get('main', False))
         }
         
         # Extract odds
         odds = selection.get('displayOdds', {}).get('american', '')
         result['Odds'] = odds.replace('−', '-') if odds else 'N/A'
         
-        # Extract basic info
-        label = selection.get('label', '')
-        points = selection.get('points')
-        market_name = market.get('name', 'Unknown Market')
+        # Extract basic info. The league/season prefix and combined 'Over 1234.5'
+        # labels are normalised away first so every branch below sees one shape.
+        label, points = resolve_outcome(selection)
+        market_name = normalize_market_name(market.get('name', 'Unknown Market'))
         market_id = market.get('id')
-        
+
         # Handle division standings specially
-        if market_type == "division_standings" and label in ['1st', '2nd', '3rd', '4th']:
-            # Get team info from event
+        if market_type == "division_standings" and re.match(r'^\d+(st|nd|rd|th)$', label):
+            # Prefer the event participant, then fall back to the market name,
+            # which reads "ARI Cardinals - Division Finishing Position".
+            team_name = None
             event_id = self.market_to_event.get(market_id)
             if event_id and event_id in self.events_info:
-                event = self.events_info[event_id]
-                participants = event.get('participants', [])
+                participants = self.events_info[event_id].get('participants', [])
                 if participants:
-                    team_name = participants[0].get('name', 'Unknown Team')
-                    result['Subject'] = team_name
-                    result['Proposition'] = f"{label} Place"
-                    return result
-        
+                    team_name = participants[0].get('name')
+            if not team_name and ' - ' in market_name:
+                team_name = market_name.split(' - ')[0].strip()
+            if team_name:
+                result['Subject'] = team_name
+                result['Proposition'] = f"{label} Place"
+                return result
+
         # Handle player props with Over/Under
         if market_type == "player_props" and label in ['Over', 'Under']:
-            # Extract player from market name (e.g., "Josh Allen - Regular Season Passing Yards")
-            if ' - ' in market_name:
-                player_name = market_name.split(' - ')[0].strip()
-                prop_type = market_name.split(' - ')[1].strip()
+            player_name, prop_type = self._split_player_market(market_name)
+            if player_name:
                 result['Subject'] = player_name
-                result['Proposition'] = f"{prop_type} - {label} {points}" if points else f"{prop_type} - {label}"
+                result['Proposition'] = f"{prop_type} - {label} {points}" if points is not None else f"{prop_type} - {label}"
                 return result
         
         # Handle threshold markets (e.g., "2750+")
         if market_type in ["threshold", "rookie_props"] and label.endswith('+'):
-            # Extract player from market name
-            if ' - ' in market_name:
-                player_name = market_name.split(' - ')[0].strip()
-                result['Subject'] = player_name
-            else:
-                result['Subject'] = "Any Player"  # Default if no player specified
-            result['Proposition'] = f"{market_name} - {label}"
+            player_name, prop_type = self._split_player_market(market_name)
+            result['Subject'] = player_name or "Any Player"
+            result['Proposition'] = f"{prop_type} - {label}"
             return result
         
         # Standard Over/Under pattern
@@ -272,6 +344,22 @@ class EnhancedDynamicParser:
         
         return result
     
+    def _split_player_market(self, market_name: str) -> Tuple[Optional[str], str]:
+        """
+        Split a (already normalised) player market name into (player, prop).
+        Handles "Matthew Stafford Regular Season Passing Yards" and the older
+        "Matthew Stafford - Passing Yards" shape.
+        """
+        match = re.match(r'^(.*?)\s+Regular Season\s+(.*)$', market_name, re.IGNORECASE)
+        if match:
+            return match.group(1).strip(), match.group(2).strip()
+
+        if ' - ' in market_name:
+            player, _, prop = market_name.partition(' - ')
+            return player.strip(), prop.strip()
+
+        return None, market_name
+
     def _extract_subject_from_market(self, market_name: str) -> str:
         """Extract subject (team/player) from market name"""
         # Pattern for "Team Name Regular Season Wins"
@@ -286,33 +374,57 @@ class EnhancedDynamicParser:
             match = re.match(pattern, market_name, re.IGNORECASE)
             if match:
                 subject = match.group(group).strip()
-                if len(subject) > 2:  # Avoid single letters
+                # Reject boilerplate. League-wide markets such as "Regular Season
+                # Total Highest Individual Passing Yards" have no participant, and
+                # slicing one out of the prefix produces a meaningless subject.
+                if len(subject) > 2 and subject.lower() not in GENERIC_SUBJECTS:
                     return subject
-        
+
         # If no pattern matches, return the full market name
         return market_name
 
 # --- ENHANCED SCRAPER WITH DYNAMIC PARSING ---
-def scrape_and_parse_draftkings(log_queue: queue.Queue, league_id: str, category_id: str, 
-                                subcategory_id: str, save_raw: bool = False) -> Tuple[pd.DataFrame, str, Dict]:
+def build_api_url(league_id: str, category_id: str, subcategory_id: str = "") -> str:
+    """
+    Build the DraftKings feed URL.
+
+    The category endpoint only returns markets for that category's *default*
+    subcategory, so any other subcategory has to be requested explicitly.
+    """
+    url = f"{DK_API_BASE}/leagues/{league_id}/categories/{category_id}"
+    if subcategory_id:
+        url += f"/subcategories/{subcategory_id}"
+    return url
+
+def fetch_dk_feed(league_id: str, category_id: str, subcategory_id: str = "") -> Dict[str, Any]:
+    """Fetch and decode a DraftKings feed."""
+    response = cffi_requests.get(
+        build_api_url(league_id, category_id, subcategory_id),
+        impersonate="chrome110",
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json()
+
+def scrape_and_parse_draftkings(log_queue: queue.Queue, league_id: str, category_id: str,
+                                subcategory_id: str, save_raw: bool = False) -> Tuple[pd.DataFrame, str, Dict, Dict]:
     """Enhanced scraper with dynamic structure analysis"""
     log_queue.put(f"Scraping DraftKings API...")
     log_queue.put(f"  League ID: {league_id}, Category ID: {category_id}, Sub-Category ID: {subcategory_id or 'None'}")
-    
-    api_url = f"https://sportsbook-nash.draftkings.com/api/sportscontent/dkusoh/v1/leagues/{league_id}/categories/{category_id}"
-    
+
     try:
-        response = cffi_requests.get(api_url, impersonate="chrome110", timeout=30)
-        response.raise_for_status()
-        data = response.json()
+        data = fetch_dk_feed(league_id, category_id, subcategory_id)
         log_queue.put("  Successfully fetched data feed.")
-        
-        # Save raw data if requested
+
+        # Save raw data if requested. Written next to the app rather than the
+        # working directory, which is arbitrary when launched from a shortcut.
         if save_raw:
-            with open(f"raw_data_{category_id}_{subcategory_id or 'all'}.json", 'w') as f:
+            raw_name = f"raw_data_{category_id}_{subcategory_id or 'all'}.json"
+            raw_path = os.path.join(app_data_dir(), raw_name)
+            with open(raw_path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2)
-            log_queue.put(f"  Saved raw data to file.")
-        
+            log_queue.put(f"  Saved raw data to {raw_path}")
+
         # Analyze structure
         analyzer = StructureAnalyzer(data, log_queue)
         analysis = analyzer.analyze_structure()
@@ -324,7 +436,7 @@ def scrape_and_parse_draftkings(log_queue: queue.Queue, league_id: str, category
         
         if not all_markets:
             log_queue.put("  No markets found in response.")
-            return pd.DataFrame(), "unknown", analysis
+            return pd.DataFrame(), "unknown", analysis, data
         
         # Create mappings for enrichment
         markets_info = {market['id']: market for market in all_markets}
@@ -349,7 +461,7 @@ def scrape_and_parse_draftkings(log_queue: queue.Queue, league_id: str, category
         
         if not filtered_selections:
             log_queue.put("  No selections found for the specified criteria.")
-            return pd.DataFrame(), "unknown", analysis
+            return pd.DataFrame(), "unknown", analysis, data
         
         # Detect market type based on patterns
         market_type = _detect_market_type_from_analysis(analysis, category_id)
@@ -362,32 +474,42 @@ def scrape_and_parse_draftkings(log_queue: queue.Queue, league_id: str, category
         for sel in filtered_selections:
             market_id = sel.get('marketId')
             market = markets_info.get(market_id, {})
-            market_name = market.get('name', 'Unknown Market')
             parsed = parser.parse_selection(sel, market, market_type)
             results.append(parsed)
         
         if not results:
             log_queue.put("  No valid betting selections parsed.")
-            return pd.DataFrame(), market_type, analysis
+            return pd.DataFrame(), market_type, analysis, data
             
         log_queue.put(f"  Parsed {len(results)} betting selections.")
-        return pd.DataFrame(results), market_type, analysis
+        return pd.DataFrame(results), market_type, analysis, data
         
     except Exception as e:
         log_queue.put(f"ERROR: An error occurred.\nDetails: {e}")
-        import traceback
-        log_queue.put(f"Traceback: {traceback.format_exc()}")
-        return pd.DataFrame(), "unknown", {}
+        status = getattr(getattr(e, 'response', None), 'status_code', None)
+        if status == 404:
+            log_queue.put(
+                "  A 404 usually means the category or sub-category ID no longer exists. "
+                "Use Tools > List Live Sub-Categories to get the current IDs."
+            )
+        else:
+            log_queue.put(f"Traceback: {traceback.format_exc()}")
+        return pd.DataFrame(), "unknown", {}, {}
 
 def _detect_market_type_from_analysis(analysis: Dict[str, Any], category_id: str) -> str:
     """Detect market type from structure analysis"""
     patterns = analysis.get('patterns', {})
     label_counts = patterns.get('label_patterns', {})
     
-    # Check label patterns
+    # Check label patterns. Labels arrive either as a bare 'Over'/'Under' or with
+    # the line folded in ('Over 3949.5'), so both forms have to be counted.
     total_labels = sum(label_counts.values())
     if total_labels > 0:
-        over_under_ratio = (label_counts.get('Over', 0) + label_counts.get('Under', 0)) / total_labels
+        over_under_count = sum(
+            count for label, count in label_counts.items()
+            if re.match(r'^(Over|Under)\b', str(label), re.IGNORECASE)
+        )
+        over_under_ratio = over_under_count / total_labels
         if over_under_ratio > 0.8:
             # Check if it's player props based on category
             if category_id == "1759":
@@ -417,13 +539,16 @@ def _detect_market_type_from_analysis(analysis: Dict[str, Any], category_id: str
 def apply_smart_formatting(df: pd.DataFrame, market_type: str, analysis: Dict) -> pd.DataFrame:
     """
     Apply smart formatting based on market type and structure.
-    For over/under markets, this function now identifies the main line by finding the
-    line with the odds closest to even money, avoiding alternate lines.
+    Over/under markets are pivoted to one row per participant. The primary line is
+    taken from DraftKings' own 'main' flag where present, falling back to the line
+    priced closest to even money.
     """
     if df.empty:
         return df
 
-    if market_type == "over_under":
+    if market_type in ("over_under", "player_props"):
+        df = df.copy()
+
         # 1. Extract bet type (Over/Under) and the betting line from the 'Proposition' column.
         # The regex is improved to handle potential positive/negative signs in the line value.
         extracted_data = df['Proposition'].str.extract(r'(Over|Under)\s+([+-]?[\d.]+)', expand=True)
@@ -436,9 +561,15 @@ def apply_smart_formatting(df: pd.DataFrame, market_type: str, analysis: Dict) -
             return pd.DataFrame()
 
         # 2. Convert 'Line' and 'Odds' columns to numeric types for calculation.
-        # Handles unicode minus signs and converts odds to numbers.
-        df['Line'] = pd.to_numeric(df['Line'])
-        df['Odds'] = pd.to_numeric(df['Odds'].astype(str).str.replace('−', '-'))
+        # Handles unicode minus signs. Selections can arrive without priced odds
+        # (suspended markets), so coerce and drop rather than raising.
+        df['Line'] = pd.to_numeric(df['Line'], errors='coerce')
+        df['Odds'] = pd.to_numeric(
+            df['Odds'].astype(str).str.replace('−', '-', regex=False), errors='coerce'
+        )
+        df.dropna(subset=['Line', 'Odds'], inplace=True)
+        if df.empty:
+            return pd.DataFrame()
 
         # 3. Pivot the data to create pairs of Over/Under odds for each unique line for each team.
         # This gives us all available betting options for each participant.
@@ -460,10 +591,22 @@ def apply_smart_formatting(df: pd.DataFrame, market_type: str, analysis: Dict) -
         # to -110, meaning the sum of their absolute values will be the smallest.
         line_options['cost'] = line_options['Over Odds'].abs() + line_options['Under Odds'].abs()
 
-        # 5. For each team ('Subject'), find the line with the minimum cost.
-        # This effectively selects the main betting line.
-        idx = line_options.groupby('Subject')['cost'].idxmin()
-        main_lines = line_options.loc[idx]
+        # 5. Carry over DK's own main-line flag. It is authoritative; the cost heuristic
+        # is only a fallback, and it does get the line wrong when an adjacent alternate
+        # happens to be priced marginally tighter than the real line.
+        if 'Main' in df.columns:
+            flags = df.groupby(['Subject', 'Line'])['Main'].any().reset_index()
+            line_options = line_options.merge(flags, on=['Subject', 'Line'], how='left')
+            line_options['Main'] = line_options['Main'].fillna(False)
+        else:
+            line_options['Main'] = False
+
+        # 6. For each team ('Subject'), take the flagged main line, falling back to the
+        # line with the minimum cost when nothing is flagged.
+        line_options = line_options.sort_values(
+            ['Subject', 'Main', 'cost'], ascending=[True, False, True]
+        )
+        main_lines = line_options.groupby('Subject', as_index=False).first()
 
         # 6. Format the final DataFrame for display.
         main_lines = main_lines.rename(columns={'Subject': 'Participant'})
@@ -476,7 +619,8 @@ def apply_smart_formatting(df: pd.DataFrame, market_type: str, analysis: Dict) -
         return main_lines[final_cols].reset_index(drop=True)
 
     # Return the original dataframe if the market type is not 'over_under'.
-    return df
+    # 'Main' is an internal helper column, so it never reaches the output/CSV.
+    return df.drop(columns=['Main'], errors='ignore')
 
 # --- GUI APPLICATION WITH ENHANCED FEATURES ---
 class ScraperApp:
@@ -498,6 +642,7 @@ class ScraperApp:
         tools_menu = Menu(menubar, tearoff=0)
         menubar.add_cascade(label="Tools", menu=tools_menu)
         tools_menu.add_command(label="Analyze API Structure", command=self.analyze_structure_only)
+        tools_menu.add_command(label="List Live Sub-Categories", command=self.list_live_subcategories)
         
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(expand=True, fill='both', padx=10, pady=10)
@@ -511,7 +656,10 @@ class ScraperApp:
         self.setup_reference_tab()
         
         self.log_queue = queue.Queue()
+        self.ui_queue = queue.Queue()
         self.last_analysis = {}
+        self.last_raw_data = {}
+        self.scraped_df = None
         self.root.after(100, self.process_queue)
 
     def setup_scraper_tab(self):
@@ -520,7 +668,7 @@ class ScraperApp:
         
         # Input fields
         tk.Label(input_frame, text="League ID:", font=("Helvetica", 10, "bold")).grid(row=0, column=0, padx=5, pady=5, sticky='w')
-        self.league_id_var = tk.StringVar(value="88808")
+        self.league_id_var = tk.StringVar(value=CONFIG['default_league_id'])
         tk.Entry(input_frame, textvariable=self.league_id_var, width=20).grid(row=0, column=1, padx=5, sticky='w')
         
         tk.Label(input_frame, text="Category ID:", font=("Helvetica", 10, "bold")).grid(row=1, column=0, padx=5, pady=5, sticky='w')
@@ -630,6 +778,24 @@ class ScraperApp:
         
         self.notebook.select(self.scraper_tab)
 
+    def run_on_ui(self, func):
+        """
+        Queue a callback to run on the Tk main loop.
+
+        Tkinter is not thread-safe, so worker threads must never touch widgets.
+        Note that root.after() is itself a Tcl call and is no safer from a worker
+        thread, hence the queue: process_queue drains it on the main thread.
+        """
+        self.ui_queue.put(func)
+
+    def set_idle_state(self, status_text, status_color):
+        """Re-enable the controls and update the status line from any thread."""
+        def apply():
+            self.scrape_button.config(state=tk.NORMAL, bg="#4CAF50")
+            self.analyze_button.config(state=tk.NORMAL)
+            self.status_label.config(text=status_text, fg=status_color)
+        self.run_on_ui(apply)
+
     def log_message(self, msg):
         self.log_widget.config(state=tk.NORMAL)
         self.log_widget.insert(tk.END, f"{msg}\n")
@@ -640,6 +806,17 @@ class ScraperApp:
         try:
             while True:
                 self.log_message(self.log_queue.get_nowait())
+        except queue.Empty:
+            pass
+
+        # Widget updates handed over by worker threads.
+        try:
+            while True:
+                callback = self.ui_queue.get_nowait()
+                try:
+                    callback()
+                except Exception as e:
+                    self.log_message(f"ERROR updating interface: {e}")
         except queue.Empty:
             pass
         finally:
@@ -670,37 +847,40 @@ class ScraperApp:
                         daemon=True).start()
 
     def run_scraping_logic(self, league_id, category_id, subcategory_id, save_raw):
-        raw_df, market_type, analysis = scrape_and_parse_draftkings(
+        raw_df, market_type, analysis, raw_data = scrape_and_parse_draftkings(
             self.log_queue, league_id, category_id, subcategory_id, save_raw
         )
-        
+
         self.last_analysis = analysis
-        
+        self.last_raw_data = raw_data
+
         if raw_df.empty:
             self.log_queue.put("Scraping finished with no results.")
-            self.scrape_button.config(state=tk.NORMAL, bg="#4CAF50")
-            self.status_label.config(text="No data found", fg="red")
+            if raw_data:
+                self.log_queue.put(
+                    "Hint: DraftKings rotates its sub-category IDs between seasons. "
+                    "Use Tools > List Live Sub-Categories to see the current ones."
+                )
+            self.set_idle_state("No data found", "red")
             return
-        
+
         # Apply smart formatting
         self.log_queue.put(f"\nApplying smart formatting for {market_type} market...")
         self.scraped_df = apply_smart_formatting(raw_df, market_type, analysis)
-        
+
         if self.scraped_df.empty:
             self.log_queue.put("Processing finished with no results.")
-            self.scrape_button.config(state=tk.NORMAL, bg="#4CAF50")
-            self.status_label.config(text="Processing failed", fg="red")
+            self.set_idle_state("Processing failed", "red")
             return
-        
+
         self.log_queue.put("\n--- Scraping Complete ---")
         self.log_queue.put(f"Market Type: {market_type}")
         self.log_queue.put(f"Total Rows: {len(self.scraped_df)}")
         self.log_queue.put(f"\n{self.scraped_df.to_string()}")
         self.log_queue.put("="*50 + "\n")
-        
-        self.scrape_button.config(state=tk.NORMAL, bg="#4CAF50")
-        self.save_button.config(state=tk.NORMAL)
-        self.status_label.config(text=f"Success! {len(self.scraped_df)} rows retrieved ({market_type})", fg="green")
+
+        self.set_idle_state(f"Success! {len(self.scraped_df)} rows retrieved ({market_type})", "green")
+        self.run_on_ui(lambda: self.save_button.config(state=tk.NORMAL))
 
     def analyze_structure_only(self):
         """Run structure analysis without full parsing"""
@@ -711,20 +891,21 @@ class ScraperApp:
             messagebox.showerror("Error", "League ID and Category ID are required for analysis.")
             return
         
+        subcategory_id = self.subcategory_id_var.get().strip()
+        self.analyze_button.config(state=tk.DISABLED)
+        self.status_label.config(text="Analyzing...", fg="orange")
         self.log_message("\n--- Running Structure Analysis Only ---")
-        threading.Thread(target=self._run_analysis_only, 
-                        args=(league_id, category_id), 
+        threading.Thread(target=self._run_analysis_only,
+                        args=(league_id, category_id, subcategory_id),
                         daemon=True).start()
-    
-    def _run_analysis_only(self, league_id, category_id):
+
+    def _run_analysis_only(self, league_id, category_id, subcategory_id=""):
         """Thread function for structure analysis"""
-        api_url = f"https://sportsbook-nash.draftkings.com/api/sportscontent/dkusoh/v1/leagues/{league_id}/categories/{category_id}"
-        
         try:
-            response = cffi_requests.get(api_url, impersonate="chrome110", timeout=30)
-            response.raise_for_status()
-            data = response.json()
-            
+            # Analyse the same feed a scrape would pull, subcategory included.
+            data = fetch_dk_feed(league_id, category_id, subcategory_id)
+            self.last_raw_data = data
+
             analyzer = StructureAnalyzer(data, self.log_queue)
             analysis = analyzer.analyze_structure()
             self.last_analysis = analysis
@@ -749,9 +930,56 @@ class ScraperApp:
                     self.log_queue.put(f"  {key}: {value}")
             
             self.log_queue.put("\nAnalysis complete. Use 'View Structure Analysis' menu for full details.")
-            
+            self.set_idle_state("Analysis complete", "green")
+
         except Exception as e:
             self.log_queue.put(f"ERROR during analysis: {e}")
+            self.set_idle_state("Analysis failed", "red")
+
+    def list_live_subcategories(self):
+        """
+        Print the category/sub-category IDs DraftKings is currently serving.
+        These rotate between seasons, which is the usual reason a saved ID
+        suddenly returns nothing, so this is the fastest way to re-sync.
+        """
+        league_id = self.league_id_var.get().strip()
+        category_id = self.category_id_var.get().strip() or "1286"
+
+        if not league_id:
+            messagebox.showerror("Error", "League ID is required.")
+            return
+
+        self.log_message("\n--- Fetching live category / sub-category IDs ---")
+        threading.Thread(target=self._run_list_subcategories,
+                        args=(league_id, category_id),
+                        daemon=True).start()
+
+    def _run_list_subcategories(self, league_id, category_id):
+        """Thread function for the live ID listing"""
+        try:
+            # Any category response carries the full cross-category listing.
+            data = fetch_dk_feed(league_id, category_id)
+            categories = {c['id']: c.get('name', '?') for c in data.get('categories', [])}
+            grouped = defaultdict(list)
+            for sub in data.get('subcategories', []):
+                grouped[sub.get('categoryId')].append(sub)
+
+            if not grouped:
+                self.log_queue.put("  No sub-categories returned for this league.")
+                self.set_idle_state("No sub-categories found", "red")
+                return
+
+            for cat_id in sorted(grouped, key=lambda c: categories.get(c, '')):
+                self.log_queue.put(f"\n{categories.get(cat_id, 'Unknown')} (Category ID: {cat_id})")
+                for sub in sorted(grouped[cat_id], key=lambda s: s.get('sortOrder', 0)):
+                    self.log_queue.put(f"    {sub.get('name', '?')} (ID: {sub.get('id')})")
+
+            self.log_queue.put(f"\nListed {sum(len(v) for v in grouped.values())} sub-categories.")
+            self.set_idle_state("Live sub-category IDs listed", "green")
+
+        except Exception as e:
+            self.log_queue.put(f"ERROR listing sub-categories: {e}")
+            self.set_idle_state("Sub-category listing failed", "red")
 
     def view_structure_analysis(self):
         """View the last structure analysis in a new window"""
@@ -817,20 +1045,29 @@ class ScraperApp:
         close_button.pack(pady=10)
 
     def export_raw_data(self):
-        """Export the last raw API response"""
-        if not hasattr(self, 'scraped_df') or self.scraped_df is None:
-            messagebox.showinfo("No Data", "No data available. Run a scrape first.")
+        """Export the raw API response from the most recent fetch"""
+        if not self.last_raw_data:
+            messagebox.showinfo("No Data", "No raw data available. Run a scrape or analysis first.")
             return
-        
+
         filepath = filedialog.asksaveasfilename(
             defaultextension=".json",
             filetypes=[("JSON files", "*.json")],
             title="Export Raw API Data"
         )
-        
-        if filepath:
-            messagebox.showinfo("Info", "Raw data export requires re-fetching. This will take a moment...")
-            # Re-run with save_raw=True would be needed here
+
+        if not filepath:
+            self.log_message("Raw export cancelled.")
+            return
+
+        try:
+            with open(filepath, 'w', encoding='utf-8') as f:
+                json.dump(self.last_raw_data, f, indent=2)
+            self.log_message(f"\nExported raw API response to: {filepath}")
+            messagebox.showinfo("Success", f"Raw data exported to:\n{filepath}")
+        except Exception as e:
+            self.log_message(f"ERROR exporting raw data: {e}")
+            messagebox.showerror("Error", f"Could not export raw data.\n\n{e}")
 
     def save_results(self):
         if self.scraped_df is None or self.scraped_df.empty:
@@ -851,13 +1088,14 @@ class ScraperApp:
             if filepath.endswith('.xlsx'):
                 self.scraped_df.to_excel(filepath, index=False)
             else:
-                self.scraped_df.to_csv(filepath, index=False)
-            
+                self.scraped_df.to_csv(filepath, index=False, encoding='utf-8')
+
             self.log_message(f"\nSuccessfully saved results to: {filepath}")
             messagebox.showinfo("Success", f"Data saved successfully to:\n{filepath}")
-            self.status_label.config(text=f"Saved to {filepath.split('/')[-1]}", fg="green")
+            self.status_label.config(text=f"Saved to {os.path.basename(filepath)}", fg="green")
         except Exception as e:
             self.log_message(f"ERROR saving file: {e}")
+            messagebox.showerror("Error", f"Could not save the file.\n\n{e}")
             messagebox.showerror("Save Error", f"An error occurred: {e}")
     
     def clear_log(self):
